@@ -56,6 +56,7 @@ function playSoftArrivalTone() {
 function SwyftAppInner() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
+  const [accountReadyUid, setAccountReadyUid] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [asyncError, setAsyncError] = useState<Error | null>(null);
@@ -97,9 +98,12 @@ function SwyftAppInner() {
       if (nextUser) {
         try {
           await ensureUserAccount(nextUser);
+          setAccountReadyUid(nextUser.uid);
         } catch (err) {
           setAsyncError(err instanceof Error ? err : new Error(String(err)));
         }
+      } else {
+        setAccountReadyUid(null);
       }
       setAuthReady(true);
     });
@@ -138,10 +142,10 @@ function SwyftAppInner() {
     });
   }
 
-  // Register device in Firestore + connect WebSocket when signed in
+  // Register device in Firestore + connect WebSocket when signed in and user doc is ready
   useEffect(() => {
     const client = socketClientRef.current;
-    if (!authReady || !user || !client) {
+    if (!authReady || !user || accountReadyUid !== user.uid || !client) {
       client?.disconnect();
       return;
     }
@@ -176,11 +180,11 @@ function SwyftAppInner() {
       window.removeEventListener('beforeunload', handleBeforeUnload);
       client.disconnect();
     };
-  }, [authReady, user, deviceId, deviceName, deviceRole, platformLabel]);
+  }, [authReady, user, accountReadyUid, deviceId, deviceName, deviceRole, platformLabel]);
 
   // Firestore real-time listeners (Devices + Transfers)
   useEffect(() => {
-    if (!authReady || !user) {
+    if (!authReady || !user || accountReadyUid !== user.uid) {
       setFirestoreDevices([]);
       setTransfers([]);
       setSpotlightTransfer(null);

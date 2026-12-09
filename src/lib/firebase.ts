@@ -9,7 +9,6 @@ import {
   getFirestore,
   limit,
   onSnapshot,
-  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -94,7 +93,24 @@ export async function testConnection(): Promise<boolean> {
 }
 
 export async function signInWithGoogle() {
-  return signInWithPopup(auth, googleProvider);
+  try {
+    return await signInWithPopup(auth, googleProvider);
+  } catch (error) {
+    const code = (error as { code?: string })?.code || '';
+    if (code === 'auth/unauthorized-domain') {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+      throw new Error(
+        `Domain "${host}" is not authorized for Firebase Google Sign-In. Please reload the AI Studio preview URL or add "${host}" under Firebase Console -> Authentication -> Settings -> Authorized domains.`,
+      );
+    }
+    if (code === 'auth/popup-blocked') {
+      throw new Error('Sign-in popup was blocked by your browser. Allow popups for this site and tap Sign in again.');
+    }
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      throw new Error('Sign-in window was closed before completing. Tap Sign in with Google to try again.');
+    }
+    throw error;
+  }
 }
 
 export async function signOutAccount() {
@@ -131,24 +147,26 @@ export async function upsertDeviceNode(
 ): Promise<void> {
   const path = `users/${uid}/devices/${device.deviceId}`;
   const ref = doc(db, 'users', uid, 'devices', device.deviceId);
+  const safeName = device.name.trim().slice(0, 80) || 'SWYFT Device';
+  const safePlatform = device.platform.trim().slice(0, 60) || 'Browser';
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
       await setDoc(ref, {
         deviceId: device.deviceId,
         ownerId: uid,
-        name: device.name.slice(0, 80),
+        name: safeName,
         role: device.role,
-        platform: device.platform.slice(0, 60),
+        platform: safePlatform,
         online: device.online,
         lastSeenAt: serverTimestamp(),
         createdAt: serverTimestamp(),
       });
     } else {
       await updateDoc(ref, {
-        name: device.name.slice(0, 80),
+        name: safeName,
         role: device.role,
-        platform: device.platform.slice(0, 60),
+        platform: safePlatform,
         online: device.online,
         lastSeenAt: serverTimestamp(),
       });
@@ -218,16 +236,19 @@ export async function saveTransferRecord(uid: string, transfer: TransferPayload)
     await setDoc(ref, {
       transferId: transfer.transferId,
       ownerId: uid,
-      objectName: transfer.objectName.slice(0, 120),
-      category: transfer.category.slice(0, 60),
-      brand: transfer.brand.slice(0, 80),
-      summary: transfer.summary.slice(0, 320),
+      objectName: transfer.objectName.trim().slice(0, 120) || 'Captured Object',
+      category: transfer.category.trim().slice(0, 60) || 'Physical Item',
+      brand: transfer.brand.trim().slice(0, 80),
+      summary: transfer.summary.trim().slice(0, 320) || 'Transferred via SWYFT.',
       dominantColor: /^#[0-9A-Fa-f]{6}$/.test(transfer.dominantColor) ? transfer.dominantColor : '#EA580C',
-      attributes: transfer.attributes.slice(0, 6).map((a) => a.slice(0, 60)),
+      attributes: transfer.attributes
+        .map((a) => String(a).trim().slice(0, 60))
+        .filter((a) => a.length > 0)
+        .slice(0, 6),
       sourceDeviceId: transfer.sourceDeviceId,
-      sourceDeviceName: transfer.sourceDeviceName.slice(0, 80),
+      sourceDeviceName: transfer.sourceDeviceName.trim().slice(0, 80) || 'Smartphone',
       targetDeviceId: transfer.targetDeviceId,
-      targetDeviceName: transfer.targetDeviceName.slice(0, 80),
+      targetDeviceName: transfer.targetDeviceName.trim().slice(0, 80) || 'Desktop',
       thumbnailDataUrl: transfer.thumbnailDataUrl.slice(0, 80000),
       status: 'arrived',
       createdAt: serverTimestamp(),
@@ -270,34 +291,35 @@ export function subscribeTransfers(
   const q = query(
     collection(db, 'users', uid, 'transfers'),
     where('ownerId', '==', uid),
-    orderBy('createdAt', 'desc'),
-    limit(40),
+    limit(50),
   );
 
   return onSnapshot(
     q,
     (snapshot) => {
-      const items: TransferPayload[] = snapshot.docs.map((d) => {
-        const data = d.data();
-        const ts = data.createdAt as Timestamp | undefined;
-        return {
-          transferId: String(data.transferId || d.id),
-          ownerId: String(data.ownerId || uid),
-          objectName: String(data.objectName || 'Object'),
-          category: String(data.category || 'Physical Item'),
-          brand: String(data.brand || ''),
-          summary: String(data.summary || ''),
-          dominantColor: String(data.dominantColor || '#EA580C'),
-          attributes: Array.isArray(data.attributes) ? data.attributes.map(String) : [],
-          sourceDeviceId: String(data.sourceDeviceId || ''),
-          sourceDeviceName: String(data.sourceDeviceName || 'Smartphone'),
-          targetDeviceId: String(data.targetDeviceId || ''),
-          targetDeviceName: String(data.targetDeviceName || 'Desktop'),
-          thumbnailDataUrl: String(data.thumbnailDataUrl || ''),
-          status: data.status === 'archived' ? 'archived' : 'arrived',
-          createdAtMs: ts?.toMillis ? ts.toMillis() : Date.now(),
-        };
-      });
+      const items: TransferPayload[] = snapshot.docs
+        .map((d) => {
+          const data = d.data();
+          const ts = data.createdAt as Timestamp | undefined;
+          return {
+            transferId: String(data.transferId || d.id),
+            ownerId: String(data.ownerId || uid),
+            objectName: String(data.objectName || 'Object'),
+            category: String(data.category || 'Physical Item'),
+            brand: String(data.brand || ''),
+            summary: String(data.summary || ''),
+            dominantColor: String(data.dominantColor || '#EA580C'),
+            attributes: Array.isArray(data.attributes) ? data.attributes.map(String) : [],
+            sourceDeviceId: String(data.sourceDeviceId || ''),
+            sourceDeviceName: String(data.sourceDeviceName || 'Smartphone'),
+            targetDeviceId: String(data.targetDeviceId || ''),
+            targetDeviceName: String(data.targetDeviceName || 'Desktop'),
+            thumbnailDataUrl: String(data.thumbnailDataUrl || ''),
+            status: (data.status === 'archived' ? 'archived' : 'arrived') as TransferPayload['status'],
+            createdAtMs: ts?.toMillis ? ts.toMillis() : Date.now(),
+          };
+        })
+        .sort((a, b) => b.createdAtMs - a.createdAtMs);
       onTransfers(items);
     },
     (error) => {
