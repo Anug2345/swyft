@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
+import { authorizedPostJson } from '../lib/apiClient';
 import { MotionDetectionEngine } from '../lib/motionEngine';
 import type { SwyftSocketClient } from '../lib/swyftSocket';
 import type {
@@ -37,6 +38,70 @@ interface MobileScannerViewProps {
   onSignOut: () => void;
 }
 
+interface SourceCropRect {
+  sx: number;
+  sy: number;
+  sw: number;
+  sh: number;
+}
+
+function computeReticleSourceCrop(
+  video: HTMLVideoElement,
+  reticle: HTMLElement | null,
+): SourceCropRect {
+  const vw = video.videoWidth || 640;
+  const vh = video.videoHeight || 480;
+
+  if (!reticle) {
+    const side = Math.round(Math.min(vw, vh) * 0.72);
+    return {
+      sx: Math.round((vw - side) / 2),
+      sy: Math.round((vh - side) / 2),
+      sw: side,
+      sh: side,
+    };
+  }
+
+  const videoRect = video.getBoundingClientRect();
+  const retRect = reticle.getBoundingClientRect();
+
+  if (videoRect.width <= 0 || videoRect.height <= 0 || retRect.width <= 0 || retRect.height <= 0) {
+    const side = Math.round(Math.min(vw, vh) * 0.72);
+    return {
+      sx: Math.round((vw - side) / 2),
+      sy: Math.round((vh - side) / 2),
+      sw: side,
+      sh: side,
+    };
+  }
+
+  // Exact mapping for `object-cover` video scaling -> intrinsic video coordinates
+  const scale = Math.max(videoRect.width / vw, videoRect.height / vh);
+  const renderedW = vw * scale;
+  const renderedH = vh * scale;
+  const offsetX = (videoRect.width - renderedW) / 2;
+  const offsetY = (videoRect.height - renderedH) / 2;
+
+  // Include a subtle 1.24x margin around the reticle brackets so full items fit cleanly
+  const expand = 1.24;
+  const retCenterX = retRect.left - videoRect.left + retRect.width / 2;
+  const retCenterY = retRect.top - videoRect.top + retRect.height / 2;
+  const boxW = retRect.width * expand;
+  const boxH = retRect.height * expand;
+
+  const rawSx = (retCenterX - boxW / 2 - offsetX) / scale;
+  const rawSy = (retCenterY - boxH / 2 - offsetY) / scale;
+  const rawSw = boxW / scale;
+  const rawSh = boxH / scale;
+
+  const sx = Math.max(0, Math.min(vw - 32, Math.round(rawSx)));
+  const sy = Math.max(0, Math.min(vh - 32, Math.round(rawSy)));
+  const sw = Math.max(32, Math.min(vw - sx, Math.round(rawSw)));
+  const sh = Math.max(32, Math.min(vh - sy, Math.round(rawSh)));
+
+  return { sx, sy, sw, sh };
+}
+
 export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
   user,
   deviceId,
@@ -50,12 +115,16 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
   onSignOut,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const reticleRef = useRef<HTMLButtonElement | null>(null);
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const thumbCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const lumaCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const prevLumaRef = useRef<Uint8Array | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const identifyAbortRef = useRef<AbortController | null>(null);
+  const scanGenerationRef = useRef(0);
+  const settleTimerRef = useRef<number | null>(null);
 
   const [cameraState, setCameraState] = useState<'initializing' | 'active' | 'denied' | 'unavailable'>('initializing');
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -97,7 +166,10 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
   }, [activeObject]);
 
   useEffect(() => {
-    const onOnline = () => setIsOnlineNetwork(true);
+    const onOnline = () => {
+      setIsOnlineNetwork(true);
+      setScanError(null);
+    };
     const onOffline = () => setIsOnlineNetwork(false);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
@@ -145,12 +217,26 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
         },
         audio: false,
       });
+
+      // Enable continuous macro/object autofocus where supported on mobile cameras
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack && typeof videoTrack.applyConstraints === 'function') {
+        try {
+          await videoTrack.applyConstraints({
+            advanced: [{ focusMode: 'continuous' } as unknown as MediaTrackConstraintSet],
+          });
+        } catch {
+          // Ignore browsers/devices without focusMode constraint
+        }
+      }
+
       streamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play().catch(() => undefined);
       }
       setUploadedPreviewUrl(null);
+      prevLumaRef.current = null;
       setCameraState('active');
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
@@ -171,6 +257,8 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
   useEffect(() => {
     void startCamera();
     return () => {
+      if (settleTimerRef.current) window.clearTimeout(settleTimerRef.current);
+      identifyAbortRef.current?.abort();
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
       }
@@ -178,33 +266,30 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
   }, [startCamera]);
 
   const identifyDataUrl = useCallback(
-    async (fullDataUrl: string, thumbDataUrl: string) => {
-      if (isIdentifyingRef.current || isTransferringRef.current) return;
-      if (!navigator.onLine) {
+    async (fullDataUrl: string, thumbDataUrl: string, force = false) => {
+      if (isTransferringRef.current) return;
+      if (isIdentifyingRef.current) {
+        if (!force) return;
+        // Manual tap supersedes any slower in-flight auto-scan
+        identifyAbortRef.current?.abort();
+      }
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
         setScanningStatus('error');
         setScanError('Internet connection lost.');
         return;
       }
 
+      const generation = ++scanGenerationRef.current;
+      const controller = new AbortController();
+      identifyAbortRef.current = controller;
       isIdentifyingRef.current = true;
+
       setScanningStatus('identifying');
       setScanError(null);
 
       try {
-        const idToken = await user.getIdToken();
-        const res = await fetch('/api/identify', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
-          body: JSON.stringify({
-            imageBase64: fullDataUrl,
-            mimeType: 'image/jpeg',
-          }),
-        });
-
-        const data = (await res.json()) as {
+        const res = await authorizedPostJson<{
           ok: boolean;
           detected?: boolean;
           message?: string;
@@ -217,15 +302,27 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
             dominantColor: string;
             attributes: string[];
           };
-        };
+        }>({
+          url: '/api/identify',
+          user,
+          timeoutMs: 15_000,
+          retries: 1,
+          signal: controller.signal,
+          body: {
+            imageBase64: fullDataUrl,
+            mimeType: 'image/jpeg',
+          },
+        });
 
-        if (!res.ok || !data.ok) {
+        if (res.aborted || generation !== scanGenerationRef.current) return;
+
+        if (!res.ok || !res.data) {
           setScanningStatus('error');
-          setScanError(data.message || 'Could not analyze camera view.');
+          setScanError(res.message || 'Could not analyze camera view.');
           return;
         }
 
-        if (!data.detected || !data.object) {
+        if (!res.data.detected || !res.data.object) {
           setScanningStatus('unclear');
           setActiveObject(null);
           return;
@@ -233,24 +330,27 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
 
         const newObj: ActiveObject = {
           revisionId: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-          name: data.object.name,
-          category: data.object.category,
-          brand: data.object.brand,
-          confidence: data.object.confidence,
-          summary: data.object.summary,
-          dominantColor: data.object.dominantColor,
-          attributes: data.object.attributes,
+          name: res.data.object.name,
+          category: res.data.object.category,
+          brand: res.data.object.brand,
+          confidence: res.data.object.confidence,
+          summary: res.data.object.summary,
+          dominantColor: res.data.object.dominantColor,
+          attributes: res.data.object.attributes,
           snapshotDataUrl: thumbDataUrl,
           identifiedAt: Date.now(),
         };
 
         setActiveObject(newObj);
         setScanningStatus('locked');
-      } catch {
-        setScanningStatus('error');
-        setScanError('Network issue while identifying object.');
+        setScanError(null);
       } finally {
-        isIdentifyingRef.current = false;
+        if (generation === scanGenerationRef.current) {
+          isIdentifyingRef.current = false;
+          if (identifyAbortRef.current === controller) {
+            identifyAbortRef.current = null;
+          }
+        }
       }
     },
     [user],
@@ -260,10 +360,10 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
     (force = false) => {
       const video = videoRef.current;
       if (!video || video.readyState < 2 || cameraState !== 'active') return;
-      if (isIdentifyingRef.current || isTransferringRef.current) return;
+      if (isTransferringRef.current) return;
+      if (!force && isIdentifyingRef.current) return;
 
-      const vw = video.videoWidth || 640;
-      const vh = video.videoHeight || 480;
+      const crop = computeReticleSourceCrop(video, reticleRef.current);
 
       if (!lumaCanvasRef.current) lumaCanvasRef.current = document.createElement('canvas');
       const lumaCanvas = lumaCanvasRef.current;
@@ -271,7 +371,7 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
       lumaCanvas.height = 16;
       const lumaCtx = lumaCanvas.getContext('2d');
       if (lumaCtx) {
-        lumaCtx.drawImage(video, 0, 0, 16, 16);
+        lumaCtx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, 16, 16);
         const pixels = lumaCtx.getImageData(0, 0, 16, 16).data;
         const currLuma = new Uint8Array(256);
         let diffSum = 0;
@@ -286,39 +386,52 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
           }
         }
         const avgDelta = prevLumaRef.current ? diffSum / 256 : 999;
-        const staleMs = activeObjectRef.current ? Date.now() - activeObjectRef.current.identifiedAt : 99999;
+        prevLumaRef.current = currLuma;
 
-        if (!force && avgDelta < 3.2 && staleMs < 5500) {
+        // If the user is rapidly panning, defer slightly until the camera settles to avoid blurry recognition
+        if (!force && avgDelta > 26 && avgDelta < 900) {
+          if (settleTimerRef.current) window.clearTimeout(settleTimerRef.current);
+          settleTimerRef.current = window.setTimeout(() => {
+            captureAndIdentifyFrame(false);
+          }, 420);
           return;
         }
-        prevLumaRef.current = currLuma;
+
+        const staleMs = activeObjectRef.current ? Date.now() - activeObjectRef.current.identifiedAt : 99999;
+        if (!force && avgDelta < 6.5 && staleMs < 11_000) {
+          return;
+        }
       }
 
       if (!captureCanvasRef.current) captureCanvasRef.current = document.createElement('canvas');
       const capCanvas = captureCanvasRef.current;
-      const targetW = Math.min(768, vw);
-      const targetH = Math.round((vh / vw) * targetW);
+      const maxEdge = 576;
+      const capScale = Math.min(1, maxEdge / Math.max(crop.sw, crop.sh));
+      const targetW = Math.max(128, Math.round(crop.sw * capScale));
+      const targetH = Math.max(128, Math.round(crop.sh * capScale));
       capCanvas.width = targetW;
       capCanvas.height = targetH;
       const capCtx = capCanvas.getContext('2d');
       if (!capCtx) return;
-      capCtx.drawImage(video, 0, 0, targetW, targetH);
-      const fullDataUrl = capCanvas.toDataURL('image/jpeg', 0.78);
+      capCtx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, targetW, targetH);
+      const fullDataUrl = capCanvas.toDataURL('image/jpeg', 0.82);
 
       if (!thumbCanvasRef.current) thumbCanvasRef.current = document.createElement('canvas');
       const thumbCanvas = thumbCanvasRef.current;
-      const thumbW = 280;
-      const thumbH = Math.round((vh / vw) * thumbW);
+      const thumbEdge = 280;
+      const thumbScale = Math.min(1, thumbEdge / Math.max(crop.sw, crop.sh));
+      const thumbW = Math.max(80, Math.round(crop.sw * thumbScale));
+      const thumbH = Math.max(80, Math.round(crop.sh * thumbScale));
       thumbCanvas.width = thumbW;
       thumbCanvas.height = thumbH;
       const thumbCtx = thumbCanvas.getContext('2d');
       let thumbDataUrl = '';
       if (thumbCtx) {
-        thumbCtx.drawImage(video, 0, 0, thumbW, thumbH);
-        thumbDataUrl = thumbCanvas.toDataURL('image/jpeg', 0.68);
+        thumbCtx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, thumbW, thumbH);
+        thumbDataUrl = thumbCanvas.toDataURL('image/jpeg', 0.72);
       }
 
-      void identifyDataUrl(fullDataUrl, thumbDataUrl);
+      void identifyDataUrl(fullDataUrl, thumbDataUrl, force);
     },
     [cameraState, identifyDataUrl],
   );
@@ -327,10 +440,10 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
     if (cameraState !== 'active') return;
     const initialTimer = window.setTimeout(() => {
       captureAndIdentifyFrame(true);
-    }, 650);
+    }, 600);
     const interval = window.setInterval(() => {
       captureAndIdentifyFrame(false);
-    }, 2200);
+    }, 2400);
     return () => {
       window.clearTimeout(initialTimer);
       window.clearInterval(interval);
@@ -340,39 +453,51 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
   const handleFileCapture = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
       const file = e.target.files?.[0];
+      e.target.value = '';
       if (!file) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        const img = new Image();
-        img.onload = () => {
+
+      const objectUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxEdge = 640;
+          const scale = Math.min(1, maxEdge / Math.max(img.width, img.height));
+          const targetW = Math.max(64, Math.round(img.width * scale));
+          const targetH = Math.max(64, Math.round(img.height * scale));
           const canvas = document.createElement('canvas');
-          const targetW = Math.min(768, img.width);
-          const targetH = Math.round((img.height / img.width) * targetW);
           canvas.width = targetW;
           canvas.height = targetH;
           const ctx = canvas.getContext('2d');
           if (!ctx) return;
           ctx.drawImage(img, 0, 0, targetW, targetH);
-          const fullUrl = canvas.toDataURL('image/jpeg', 0.78);
+          const fullUrl = canvas.toDataURL('image/jpeg', 0.82);
 
+          const tScale = Math.min(1, 280 / Math.max(img.width, img.height));
+          const tW = Math.max(64, Math.round(img.width * tScale));
+          const tH = Math.max(64, Math.round(img.height * tScale));
           const tCanvas = document.createElement('canvas');
-          const tW = 280;
-          const tH = Math.round((img.height / img.width) * tW);
           tCanvas.width = tW;
           tCanvas.height = tH;
           const tCtx = tCanvas.getContext('2d');
           let thumbUrl = '';
           if (tCtx) {
             tCtx.drawImage(img, 0, 0, tW, tH);
-            thumbUrl = tCanvas.toDataURL('image/jpeg', 0.68);
+            thumbUrl = tCanvas.toDataURL('image/jpeg', 0.72);
           }
+
           setUploadedPreviewUrl(fullUrl);
-          void identifyDataUrl(fullUrl, thumbUrl);
-        };
-        img.src = String(reader.result);
+          setSettingsSheetOpen(false);
+          void identifyDataUrl(fullUrl, thumbUrl, true);
+        } finally {
+          URL.revokeObjectURL(objectUrl);
+        }
       };
-      reader.readAsDataURL(file);
-      e.target.value = '';
+      img.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        setScanningStatus('error');
+        setScanError('Could not read selected photo. Please try JPEG or PNG.');
+      };
+      img.src = objectUrl;
     },
     [identifyDataUrl],
   );
@@ -383,7 +508,7 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
     const currentObj = activeObjectRef.current;
     const desktop = targetDesktopRef.current;
 
-    if (!navigator.onLine) {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setTransferPhase('error');
       setTransferFeedback('Offline — reconnect to the internet to transfer.');
       return;
@@ -391,7 +516,7 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
 
     if (!currentObj) {
       setTransferPhase('error');
-      setTransferFeedback('No active object in view yet. Point your camera at an item.');
+      setTransferFeedback('No active object locked yet. Center an item in the reticle.');
       return;
     }
 
@@ -413,38 +538,34 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
     window.setTimeout(() => setShowFlash(false), 450);
 
     try {
-      const idToken = await user.getIdToken();
       const idempotencyKey = `shake_${deviceId}_${currentObj.revisionId}`;
 
-      const authRes = await fetch('/api/transfers/authorize', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          sourceDeviceId: deviceId,
-          targetDeviceId: desktop.deviceId,
-          idempotencyKey,
-        }),
-      });
-
-      const authData = (await authRes.json()) as {
+      const authRes = await authorizedPostJson<{
         ok: boolean;
         transferId?: string;
         transferToken?: string;
         message?: string;
-      };
+      }>({
+        url: '/api/transfers/authorize',
+        user,
+        timeoutMs: 10_000,
+        retries: 1,
+        body: {
+          sourceDeviceId: deviceId,
+          targetDeviceId: desktop.deviceId,
+          idempotencyKey,
+        },
+      });
 
-      if (!authRes.ok || !authData.ok || !authData.transferToken) {
+      if (!authRes.ok || !authRes.data?.transferToken) {
         setTransferPhase('error');
-        setTransferFeedback(authData.message || 'Transfer authorization failed.');
+        setTransferFeedback(authRes.message || 'Transfer authorization failed.');
         setTrailObject(null);
         return;
       }
 
       const dispatchRes = await socketClient.dispatchTransfer({
-        transferToken: authData.transferToken,
+        transferToken: authRes.data.transferToken,
         objectPayload: {
           objectName: currentObj.name,
           category: currentObj.category,
@@ -477,16 +598,21 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
         setTrailObject(null);
       }, 1100);
       window.setTimeout(() => {
-        setTransferPhase((prev) => (prev === 'sent' ? 'idle' : prev));
-      }, 3600);
+        setTransferPhase((prev) => (prev === 'sent' || prev === 'error' ? 'idle' : prev));
+      }, 4200);
     }
   }, [deviceId, deviceName, socketClient, user]);
+
+  const executeShakeTransferRef = useRef(executeShakeTransfer);
+  useEffect(() => {
+    executeShakeTransferRef.current = executeShakeTransfer;
+  }, [executeShakeTransfer]);
 
   useEffect(() => {
     const engine = new MotionDetectionEngine(
       {
         onShakeDetected: () => {
-          void executeShakeTransfer();
+          void executeShakeTransferRef.current();
         },
         onTelemetry: (t) => {
           setMotionTelemetry(t);
@@ -506,7 +632,7 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
       engine.stop();
       motionEngineRef.current = null;
     };
-  }, [executeShakeTransfer]);
+  }, []);
 
   useEffect(() => {
     motionEngineRef.current?.setSensitivity(sensitivity);
@@ -542,10 +668,10 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
         muted
         autoPlay
         className={`absolute inset-0 w-full h-full object-cover ${
-          cameraState === 'active' ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          cameraState === 'active' && !uploadedPreviewUrl ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
       />
-      {uploadedPreviewUrl && cameraState !== 'active' && (
+      {uploadedPreviewUrl && (
         <img
           src={uploadedPreviewUrl}
           alt="Captured object"
@@ -574,12 +700,28 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
           <span className="font-display text-lg font-bold tracking-tight bg-gradient-to-r from-white via-orange-200 to-amber-300 bg-clip-text text-transparent whitespace-nowrap shrink-0">
             SWYFT
           </span>
-          <span className="text-xs text-emerald-300 font-medium truncate">
+          <span
+            className={`text-xs font-medium truncate ${
+              wsConnected ? 'text-emerald-300' : 'text-amber-300'
+            }`}
+          >
             {wsConnected ? 'Synced' : 'Reconnecting'}
           </span>
         </div>
 
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {uploadedPreviewUrl && cameraState === 'active' && (
+            <button
+              type="button"
+              onClick={() => {
+                setUploadedPreviewUrl(null);
+                captureAndIdentifyFrame(true);
+              }}
+              className="min-h-[44px] px-2.5 rounded-xl bg-black/50 backdrop-blur-md border border-white/15 text-xs font-medium text-white/90 hover:bg-black/70 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              Live view
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setSettingsSheetOpen(true)}
@@ -598,37 +740,43 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
         </div>
       </header>
 
-      {/* Center Animated Reticle & Camera Fallback States (fluid sizing for short/narrow phones) */}
+      {/* Center Animated Reticle & Camera Fallback States */}
       <div className="relative z-10 flex-1 min-h-0 flex flex-col items-center justify-center px-4 sm:px-6 py-2">
         {cameraState === 'active' ? (
           <motion.button
+            ref={reticleRef}
             type="button"
             animate={activeObject ? { scale: [1, 1.02, 1] } : { scale: 1 }}
             transition={{ duration: 2.4, repeat: Infinity, ease: 'easeInOut' }}
-            onClick={() => captureAndIdentifyFrame(true)}
-            aria-label="Tap to re-scan focal object"
-            className="relative w-[min(56vw,30dvh,248px)] h-[min(56vw,30dvh,248px)] min-w-[144px] min-h-[144px] flex items-center justify-center focus-visible:outline-none group cursor-pointer overflow-hidden rounded-3xl"
+            onClick={() => {
+              if (uploadedPreviewUrl) {
+                setUploadedPreviewUrl(null);
+              }
+              captureAndIdentifyFrame(true);
+            }}
+            aria-label="Tap to capture and identify centered object"
+            className="relative w-[min(60vw,32dvh,256px)] h-[min(60vw,32dvh,256px)] min-w-[152px] min-h-[152px] flex items-center justify-center focus-visible:outline-none group cursor-pointer overflow-hidden rounded-3xl"
           >
             {/* Dynamic corner viewfinders */}
             <span
               className="absolute top-0 left-0 w-8 h-8 border-t-2 border-l-2 rounded-tl-2xl transition-colors duration-300"
-              style={{ borderColor: activeObject ? activeAccent : 'rgba(255,255,255,0.7)' }}
+              style={{ borderColor: activeObject ? activeAccent : 'rgba(255,255,255,0.75)' }}
             />
             <span
               className="absolute top-0 right-0 w-8 h-8 border-t-2 border-r-2 rounded-tr-2xl transition-colors duration-300"
-              style={{ borderColor: activeObject ? activeAccent : 'rgba(255,255,255,0.7)' }}
+              style={{ borderColor: activeObject ? activeAccent : 'rgba(255,255,255,0.75)' }}
             />
             <span
               className="absolute bottom-0 left-0 w-8 h-8 border-b-2 border-l-2 rounded-bl-2xl transition-colors duration-300"
-              style={{ borderColor: activeObject ? activeAccent : 'rgba(255,255,255,0.7)' }}
+              style={{ borderColor: activeObject ? activeAccent : 'rgba(255,255,255,0.75)' }}
             />
             <span
               className="absolute bottom-0 right-0 w-8 h-8 border-b-2 border-r-2 rounded-br-2xl transition-colors duration-300"
-              style={{ borderColor: activeObject ? activeAccent : 'rgba(255,255,255,0.7)' }}
+              style={{ borderColor: activeObject ? activeAccent : 'rgba(255,255,255,0.75)' }}
             />
 
             {/* Animated optical sweep line while scanning */}
-            {!activeObject && (
+            {(!activeObject || scanningStatus === 'identifying') && (
               <div
                 className="animate-scan-sweep pointer-events-none absolute inset-x-4 h-0.5 rounded-full"
                 style={{
@@ -639,13 +787,13 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
 
             <div className="text-center px-3">
               {scanningStatus === 'identifying' && !activeObject && (
-                <span className="text-xs font-medium text-white bg-black/55 backdrop-blur-md px-3.5 py-1.5 rounded-lg border border-white/15">
-                  Identifying object...
+                <span className="text-xs font-medium text-white bg-black/60 backdrop-blur-md px-3.5 py-1.5 rounded-lg border border-white/15">
+                  Identifying exact item...
                 </span>
               )}
               {scanningStatus === 'unclear' && !activeObject && (
-                <span className="text-xs text-white/85 bg-black/55 backdrop-blur-md px-3.5 py-1.5 rounded-lg border border-white/10">
-                  Center an object in frame
+                <span className="text-xs text-white/90 bg-black/60 backdrop-blur-md px-3.5 py-1.5 rounded-lg border border-white/10">
+                  Center item inside brackets
                 </span>
               )}
             </div>
@@ -686,16 +834,17 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
                 </button>
               </div>
             )}
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*"
-              capture="environment"
-              onChange={handleFileCapture}
-              className="hidden"
-            />
           </motion.div>
         )}
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          onChange={handleFileCapture}
+          className="hidden"
+        />
 
         {/* Motion trail flying card on shake */}
         <AnimatePresence>
@@ -722,24 +871,35 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
           <motion.div
             initial={{ opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
-            className={`px-3.5 py-2.5 rounded-xl backdrop-blur-md border text-xs font-medium flex items-center gap-2.5 ${
+            className={`px-3.5 py-2.5 rounded-xl backdrop-blur-md border text-xs font-medium flex items-center justify-between gap-2.5 ${
               !isOnlineNetwork || transferPhase === 'error' || scanError
                 ? 'bg-red-950/85 border-red-400/35 text-red-100'
                 : 'bg-emerald-950/90 border-emerald-400/40 text-emerald-100'
             }`}
           >
-            {!isOnlineNetwork ? (
-              <WifiOff className="w-4 h-4 shrink-0" />
-            ) : transferPhase === 'sent' ? (
-              <Check className="w-4 h-4 shrink-0 text-emerald-300" />
-            ) : (
-              <AlertCircle className="w-4 h-4 shrink-0" />
+            <div className="flex items-center gap-2.5 min-w-0">
+              {!isOnlineNetwork ? (
+                <WifiOff className="w-4 h-4 shrink-0" />
+              ) : transferPhase === 'sent' ? (
+                <Check className="w-4 h-4 shrink-0 text-emerald-300" />
+              ) : (
+                <AlertCircle className="w-4 h-4 shrink-0" />
+              )}
+              <span className="truncate">
+                {!isOnlineNetwork
+                  ? 'Offline — waiting for network connection'
+                  : transferFeedback || scanError}
+              </span>
+            </div>
+            {scanError && isOnlineNetwork && cameraState === 'active' && (
+              <button
+                type="button"
+                onClick={() => captureAndIdentifyFrame(true)}
+                className="px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white text-[11px] font-semibold shrink-0 cursor-pointer"
+              >
+                Retry
+              </button>
             )}
-            <span className="truncate">
-              {!isOnlineNetwork
-                ? 'Offline — waiting for network connection'
-                : transferFeedback || scanError}
-            </span>
           </motion.div>
         )}
 
@@ -773,7 +933,7 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
                     </>
                   )}
                   <span aria-hidden="true">·</span>
-                  <span>{scanningStatus === 'identifying' ? 'Updating' : 'Active'}</span>
+                  <span>{scanningStatus === 'identifying' ? 'Refining' : 'Active'}</span>
                 </div>
                 <h2 className="font-display text-lg font-semibold text-white truncate">
                   {activeObject.name}
@@ -782,26 +942,37 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
                   {activeObject.summary}
                 </p>
               </div>
-              {activeObject.snapshotDataUrl && (
-                <img
-                  src={activeObject.snapshotDataUrl}
-                  alt={activeObject.name}
-                  referrerPolicy="no-referrer"
-                  className="w-14 h-14 rounded-xl object-cover border-2 shrink-0"
-                  style={{ borderColor: `${activeAccent}88` }}
-                />
-              )}
+              <div className="flex flex-col items-end gap-1.5 shrink-0">
+                {activeObject.snapshotDataUrl && (
+                  <img
+                    src={activeObject.snapshotDataUrl}
+                    alt={activeObject.name}
+                    referrerPolicy="no-referrer"
+                    className="w-14 h-14 rounded-xl object-cover border-2 shrink-0"
+                    style={{ borderColor: `${activeAccent}88` }}
+                  />
+                )}
+                {cameraState === 'active' && (
+                  <button
+                    type="button"
+                    onClick={() => captureAndIdentifyFrame(true)}
+                    className="text-[11px] font-medium text-orange-300 hover:text-orange-200 cursor-pointer"
+                  >
+                    Re-scan
+                  </button>
+                )}
+              </div>
             </motion.div>
           ) : (
             <div className="flex items-center justify-between gap-3 py-1">
               <div>
                 <p className="font-display text-sm font-semibold text-white">
                   {scanningStatus === 'identifying'
-                    ? 'Scanning object in frame...'
-                    : 'Point camera at an object'}
+                    ? 'Identifying object in reticle...'
+                    : 'Point reticle at an object'}
                 </p>
                 <p className="text-xs text-white/65 mt-0.5">
-                  Once identified, shake your phone to transfer it.
+                  Tap the center brackets to lock, then shake phone to send.
                 </p>
               </div>
               {cameraState === 'active' && (
@@ -989,7 +1160,7 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
             >
               <div className="w-10 h-1 bg-white/25 rounded-full mx-auto" />
               <div className="flex items-center justify-between">
-                <h3 className="font-display text-base font-semibold text-white">Shake & Device Settings</h3>
+                <h3 className="font-display text-base font-semibold text-white">Shake & Camera Settings</h3>
                 <button
                   type="button"
                   onClick={() => setSettingsSheetOpen(false)}
@@ -1020,6 +1191,18 @@ export const MobileScannerView: React.FC<MobileScannerViewProps> = ({
                 <p className="text-[11px] text-white/55">
                   Requires rapid back-and-forth wrist oscillations so normal camera movement never triggers a send.
                 </p>
+              </div>
+
+              <div className="space-y-2">
+                <p className="text-xs font-medium text-white/75">High-resolution still capture</p>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="min-h-[44px] w-full rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium text-white flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Camera className="w-4 h-4 text-orange-300" />
+                  Snap full-resolution photo or upload item
+                </button>
               </div>
 
               <div className="pt-2 border-t border-white/10 flex items-center justify-between">

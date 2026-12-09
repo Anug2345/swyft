@@ -158,25 +158,39 @@ function SwyftAppInner() {
       platform: platformLabel,
     });
 
-    void upsertDeviceNode(user.uid, {
-      deviceId,
-      name: deviceName,
-      role: deviceRole,
-      platform: platformLabel,
-      online: true,
-    }).catch((err) => setAsyncError(err instanceof Error ? err : new Error(String(err))));
+    const syncDevicePresence = () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      void upsertDeviceNode(user.uid, {
+        deviceId,
+        name: deviceName,
+        role: deviceRole,
+        platform: platformLabel,
+        online: true,
+      }).catch((err) => {
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        if (msg.includes('offline') || msg.includes('unavailable')) return;
+        console.warn('Device presence sync warning:', err);
+      });
+    };
+
+    syncDevicePresence();
 
     const heartbeat = window.setInterval(() => {
-      void markDeviceHeartbeat(user.uid, deviceId, true);
+      void markDeviceHeartbeat(user.uid, deviceId, true).catch(() => undefined);
     }, 60_000);
 
-    const handleBeforeUnload = () => {
-      void markDeviceHeartbeat(user.uid, deviceId, false);
+    const handleOnline = () => {
+      syncDevicePresence();
     };
+    const handleBeforeUnload = () => {
+      void markDeviceHeartbeat(user.uid, deviceId, false).catch(() => undefined);
+    };
+    window.addEventListener('online', handleOnline);
     window.addEventListener('beforeunload', handleBeforeUnload);
 
     return () => {
       window.clearInterval(heartbeat);
+      window.removeEventListener('online', handleOnline);
       window.removeEventListener('beforeunload', handleBeforeUnload);
       client.disconnect();
     };
@@ -210,7 +224,7 @@ function SwyftAppInner() {
       unsubDevices();
       unsubTransfers();
     };
-  }, [authReady, user]);
+  }, [authReady, user, accountReadyUid]);
 
   // Merge real-time WebSocket presence with persisted Firestore device directory
   const mergedDevices = useMemo<DeviceNode[]>(() => {

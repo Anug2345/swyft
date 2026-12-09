@@ -63,6 +63,7 @@ interface ConnectedClient {
   platform: string;
   connectedAt: number;
   lastHeartbeatAt: number;
+  isAlive: boolean;
 }
 
 const clientsBySocket = new Map<WebSocket, ConnectedClient>();
@@ -190,9 +191,13 @@ async function verifyBearerToken(authHeader?: string): Promise<{ uid: string; em
   if (!token) return null;
   try {
     const decoded = await adminAuth.verifyIdToken(token);
-    if (!decoded.email_verified) return null;
+    if (!decoded.email_verified) {
+      console.warn('[SWYFT auth] Token rejected: email_verified is false for uid:', decoded.uid);
+      return null;
+    }
     return { uid: decoded.uid, email: decoded.email };
-  } catch {
+  } catch (err) {
+    console.warn('[SWYFT auth] verifyIdToken failed:', err instanceof Error ? err.message : String(err));
     return null;
   }
 }
@@ -300,7 +305,7 @@ function executeTransferDelivery(
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '6mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'swyft' });
@@ -325,7 +330,7 @@ async function startServer() {
     }
 
     const { imageBase64, mimeType } = req.body ?? {};
-    if (typeof imageBase64 !== 'string' || imageBase64.length < 100 || imageBase64.length > 3_000_000) {
+    if (typeof imageBase64 !== 'string' || imageBase64.length < 100 || imageBase64.length > 5_500_000) {
       res.status(400).json({ ok: false, code: 'INVALID_IMAGE', message: 'Valid camera frame required.' });
       return;
     }
@@ -333,8 +338,8 @@ async function startServer() {
     const allowedMime = mimeType === 'image/png' || mimeType === 'image/webp' ? mimeType : 'image/jpeg';
     const cleanBase64 = imageBase64.includes(',') ? imageBase64.split(',')[1] : imageBase64;
 
-    try {
-      const response = await ai.models.generateContent({
+    const callIdentifyModel = () =>
+      ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: {
           parts: [
@@ -346,15 +351,21 @@ async function startServer() {
             },
             {
               text:
-                'Identify the single primary physical object in the center/foreground of this camera view. ' +
-                'If the user is pointing at a clear, recognizable item (bottle, phone, mug, headphones, book, keyboard, fruit, shoe, watch, etc.), ' +
-                'set detected=true and provide its specific name (include brand/model if clearly visible, e.g. "Coca-Cola Classic Bottle"), ' +
-                'concise category, brand (or empty string), 1-sentence visual summary, dominant hex color (#RRGGBB), and 2-4 crisp visual traits. ' +
-                'If the frame is blank, severely blurred, dark, or has no distinct focal object, set detected=false and confidence=0.',
+                'This image is a tight center-cropped viewfinder snapshot from a smartphone camera.\n' +
+                'Identify ONLY the single primary physical item centered in the foreground.\n' +
+                'Be as exact and specific as visually verifiable:\n' +
+                '- Include exact brand, product variant/flavor, or model name whenever readable or recognizable ' +
+                '(e.g., "Coca-Cola Zero Sugar 500ml Bottle", "Apple AirPods Pro (2nd Gen)", "Logitech MX Master 3S Mouse", "Stanley Quencher Tumbler").\n' +
+                '- Include distinguishing color or material if no brand is visible (e.g., "Matte Sage Ceramic Coffee Mug", "Brushed Steel Mechanical Keyboard").\n' +
+                '- Ignore distant background clutter (desk surface, wall, floor, or fingers holding the object).\n' +
+                '- If the frame is blank, severely blurred, pitch dark, or shows only an empty wall/desk with no focal object, set detected=false and confidence=0.',
             },
           ],
         },
         config: {
+          systemInstruction:
+            'You are the high-precision visual object recognizer for SWYFT. ' +
+            'Return strict JSON matching the schema. Keep names crisp (2-6 words), accurate, and never hallucinate unreadable brands.',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
@@ -377,7 +388,34 @@ async function startServer() {
         },
       });
 
-      const rawText = (response.text ?? '').trim();
+    try {
+      let response;
+      try {
+        response = await callIdentifyModel();
+      } catch (firstErr) {
+        const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+        const transient =
+          firstMsg.includes('503') ||
+          firstMsg.includes('UNAVAILABLE') ||
+          firstMsg.includes('ECONNRESET') ||
+          firstMsg.includes('ETIMEDOUT') ||
+          firstMsg.includes('fetch failed');
+        if (!transient) throw firstErr;
+        await new Promise((r) => setTimeout(r, 450));
+        response = await callIdentifyModel();
+      }
+
+      const rawText = (response.text ?? '')
+        .trim()
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/```$/i, '')
+        .trim();
+
+      if (!rawText) {
+        throw new Error('Empty response from Gemini Vision');
+      }
+
       const parsed = JSON.parse(rawText) as {
         detected: boolean;
         name: string;
@@ -389,14 +427,15 @@ async function startServer() {
         attributes: string[];
       };
 
+      const confidence = Math.max(0, Math.min(1, Number(parsed.confidence) || 0));
       res.json({
         ok: true,
-        detected: Boolean(parsed.detected) && (parsed.confidence ?? 0) >= 0.45,
+        detected: Boolean(parsed.detected) && confidence >= 0.42,
         object: {
           name: sanitizeText(parsed.name, 120, 'Unrecognized Object'),
           category: sanitizeText(parsed.category, 60, 'Object'),
           brand: sanitizeText(parsed.brand, 80, ''),
-          confidence: Math.max(0, Math.min(1, Number(parsed.confidence) || 0)),
+          confidence,
           summary: sanitizeText(parsed.summary, 320, 'Object detected in camera frame.'),
           dominantColor: sanitizeHexColor(parsed.dominantColor),
           attributes: Array.isArray(parsed.attributes)
@@ -405,14 +444,28 @@ async function startServer() {
         },
       });
     } catch (err) {
+      console.error('[SWYFT /api/identify] Error:', err);
       const msg = err instanceof Error ? err.message : 'Object identification failed';
       const isQuota = msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429');
-      res.status(isQuota ? 429 : 500).json({
+      const isAuthKey = msg.includes('PERMISSION_DENIED') || msg.includes('API_KEY_INVALID') || msg.includes('403');
+      const isNotFound = msg.includes('NOT_FOUND') || msg.includes('404');
+
+      res.status(isQuota ? 429 : isAuthKey ? 503 : 500).json({
         ok: false,
-        code: isQuota ? 'QUOTA_EXCEEDED' : 'IDENTIFICATION_FAILED',
+        code: isQuota
+          ? 'QUOTA_EXCEEDED'
+          : isAuthKey
+            ? 'GEMINI_AUTH_ERROR'
+            : isNotFound
+              ? 'MODEL_UNAVAILABLE'
+              : 'IDENTIFICATION_FAILED',
         message: isQuota
-          ? 'Gemini API quota reached. Please check your API billing tier or retry shortly.'
-          : 'Could not identify the object in view.',
+          ? 'Gemini API quota reached. Please retry in a few seconds.'
+          : isAuthKey
+            ? 'Gemini API access rejected. Check GEMINI_API_KEY in Settings > Secrets.'
+            : isNotFound
+              ? 'Vision model unavailable. Please try again.'
+              : 'Could not identify the object in view. Hold steady and try again.',
       });
     }
   });
@@ -492,6 +545,25 @@ async function startServer() {
     res.json(result);
   });
 
+  // Ensure API errors (413 payload too large, malformed JSON, etc.) always respond with JSON
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (!req.path.startsWith('/api/')) {
+      next(err);
+      return;
+    }
+    const status = (err as { status?: number })?.status || 500;
+    const type = (err as { type?: string })?.type || '';
+    if (type === 'entity.too.large' || status === 413) {
+      res.status(413).json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Image payload was too large.' });
+      return;
+    }
+    if (err instanceof SyntaxError && status === 400) {
+      res.status(400).json({ ok: false, code: 'BAD_JSON', message: 'Invalid JSON request body.' });
+      return;
+    }
+    res.status(status).json({ ok: false, code: 'SERVER_ERROR', message: 'Unexpected server error.' });
+  });
+
   // Frontend Vite middleware (dev) or dist static serving (prod)
   if (!isProduction) {
     const vite = await createViteServer({
@@ -512,7 +584,60 @@ async function startServer() {
   // Real-time WebSocket hub on /ws
   const wss = new WebSocketServer({ server, path: '/ws' });
 
+  const cleanupSocket = (ws: WebSocket) => {
+    const info = clientsBySocket.get(ws);
+    if (!info) return;
+    clientsBySocket.delete(ws);
+    const set = userSockets.get(info.uid);
+    if (set) {
+      set.delete(ws);
+      if (set.size === 0) {
+        userSockets.delete(info.uid);
+      }
+    }
+    broadcastPresence(info.uid);
+  };
+
+  // Protocol-level ping/pong keepalive prevents reverse proxies & mobile NAT from silently dropping idle sockets
+  const wsKeepaliveTimer = setInterval(() => {
+    for (const [sock, info] of clientsBySocket.entries()) {
+      if (!info.isAlive) {
+        try {
+          sock.terminate();
+        } catch {
+          // ignore
+        }
+        cleanupSocket(sock);
+        continue;
+      }
+      info.isAlive = false;
+      if (sock.readyState === WebSocket.OPEN) {
+        try {
+          sock.ping();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, 20_000);
+
+  wss.on('close', () => {
+    clearInterval(wsKeepaliveTimer);
+  });
+
   wss.on('connection', (ws) => {
+    ws.on('pong', () => {
+      const info = clientsBySocket.get(ws);
+      if (info) {
+        info.isAlive = true;
+        info.lastHeartbeatAt = Date.now();
+      }
+    });
+
+    ws.on('error', () => {
+      cleanupSocket(ws);
+    });
+
     ws.on('message', async (raw) => {
       let msg: Record<string, unknown>;
       try {
@@ -541,6 +666,24 @@ async function startServer() {
           return;
         }
 
+        // Evict any older half-open socket for the same (uid, deviceId)
+        const existingUserSockets = userSockets.get(verified.uid);
+        if (existingUserSockets) {
+          for (const oldSock of Array.from(existingUserSockets)) {
+            if (oldSock === ws) continue;
+            const oldInfo = clientsBySocket.get(oldSock);
+            if (oldInfo && oldInfo.deviceId === deviceId) {
+              clientsBySocket.delete(oldSock);
+              existingUserSockets.delete(oldSock);
+              try {
+                oldSock.close(4002, 'Superseded by new connection');
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+
         const client: ConnectedClient = {
           ws,
           uid: verified.uid,
@@ -550,6 +693,7 @@ async function startServer() {
           platform,
           connectedAt: Date.now(),
           lastHeartbeatAt: Date.now(),
+          isAlive: true,
         };
         clientsBySocket.set(ws, client);
         if (!userSockets.has(verified.uid)) {
@@ -569,7 +713,11 @@ async function startServer() {
       }
 
       if (msg.type === 'device:heartbeat') {
+        client.isAlive = true;
         client.lastHeartbeatAt = Date.now();
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'device:pong', ts: client.lastHeartbeatAt }));
+        }
         return;
       }
 
@@ -620,17 +768,7 @@ async function startServer() {
     });
 
     ws.on('close', () => {
-      const info = clientsBySocket.get(ws);
-      if (!info) return;
-      clientsBySocket.delete(ws);
-      const set = userSockets.get(info.uid);
-      if (set) {
-        set.delete(ws);
-        if (set.size === 0) {
-          userSockets.delete(info.uid);
-        }
-      }
-      broadcastPresence(info.uid);
+      cleanupSocket(ws);
     });
   });
 

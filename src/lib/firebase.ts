@@ -177,6 +177,7 @@ export async function upsertDeviceNode(
 }
 
 export async function markDeviceHeartbeat(uid: string, deviceId: string, online: boolean): Promise<void> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
   const path = `users/${uid}/devices/${deviceId}`;
   const ref = doc(db, 'users', uid, 'devices', deviceId);
   try {
@@ -185,8 +186,17 @@ export async function markDeviceHeartbeat(uid: string, deviceId: string, online:
       lastSeenAt: serverTimestamp(),
     });
   } catch (error) {
-    // Non-fatal if device doc was removed
-    if (error instanceof Error && error.message.includes('NOT_FOUND')) return;
+    const msg = error instanceof Error ? error.message.toLowerCase() : '';
+    const code = (error as { code?: string })?.code || '';
+    if (
+      msg.includes('not_found') ||
+      msg.includes('offline') ||
+      msg.includes('unavailable') ||
+      code === 'unavailable' ||
+      code === 'not-found'
+    ) {
+      return;
+    }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }

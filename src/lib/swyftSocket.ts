@@ -1,4 +1,5 @@
 import type { User } from 'firebase/auth';
+import { authorizedPostJson } from './apiClient';
 import type { DeviceNode, DeviceRole, TransferPayload } from '../types/swyft';
 
 export interface SwyftSocketCallbacks {
@@ -21,7 +22,9 @@ export class SwyftSocketClient {
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
   private reconnectAttempt = 0;
+  private lastPongAt = 0;
   private seenTransferIds = new Set<string>();
+  private lifecycleBound = false;
 
   constructor(callbacks: SwyftSocketCallbacks) {
     this.callbacks = callbacks;
@@ -40,7 +43,8 @@ export class SwyftSocketClient {
     this.role = params.role;
     this.platform = params.platform;
     this.stopped = false;
-    this.openSocket();
+    this.bindLifecycleListeners();
+    void this.openSocket();
   }
 
   public updateIdentity(deviceName: string, role: DeviceRole) {
@@ -53,12 +57,18 @@ export class SwyftSocketClient {
 
   public disconnect() {
     this.stopped = true;
+    this.unbindLifecycleListeners();
     if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer);
     if (this.heartbeatTimer) window.clearInterval(this.heartbeatTimer);
     this.reconnectTimer = null;
     this.heartbeatTimer = null;
     if (this.ws) {
-      this.ws.close();
+      try {
+        this.ws.onclose = null;
+        this.ws.close();
+      } catch {
+        // ignore
+      }
       this.ws = null;
     }
     this.callbacks.onConnectionChange(false);
@@ -66,57 +76,113 @@ export class SwyftSocketClient {
 
   public sendAck(transferId: string, sourceDeviceId: string) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: 'transfer:ack', transferId, sourceDeviceId }));
+      try {
+        this.ws.send(JSON.stringify({ type: 'transfer:ack', transferId, sourceDeviceId }));
+      } catch {
+        // ignore non-fatal ack drop
+      }
     }
   }
 
+  /**
+   * Executes transfer via confirmed HTTP POST so the phone receives synchronous
+   * server delivery confirmation even if its mobile WebSocket is waking from sleep.
+   */
   public async dispatchTransfer(params: {
     transferToken: string;
     objectPayload: Record<string, unknown>;
   }): Promise<{ ok: boolean; error?: string }> {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(
-        JSON.stringify({
-          type: 'transfer:execute',
-          transferToken: params.transferToken,
-          object: params.objectPayload,
-        }),
-      );
-      return { ok: true };
-    }
-
-    // Automatic HTTP fallback if WebSocket is momentarily reconnecting
     if (!this.user) {
       return { ok: false, error: 'Sign in required.' };
     }
-    const idToken = await this.user.getIdToken();
-    const res = await fetch('/api/transfers/execute', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
-      body: JSON.stringify({
+
+    const res = await authorizedPostJson<{ ok?: boolean; message?: string }>({
+      url: '/api/transfers/execute',
+      user: this.user,
+      timeoutMs: 10_000,
+      retries: 1,
+      body: {
         transferToken: params.transferToken,
         object: params.objectPayload,
-      }),
+      },
     });
-    const data = (await res.json()) as { ok?: boolean; message?: string };
-    if (!res.ok || !data.ok) {
-      return { ok: false, error: data.message || 'Transfer failed.' };
+
+    if (!res.ok) {
+      return { ok: false, error: res.message || 'Transfer could not be delivered.' };
     }
     return { ok: true };
   }
 
+  private handleVisibilityOrOnline = () => {
+    if (this.stopped || !this.user) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+    const isOpen = this.ws && this.ws.readyState === WebSocket.OPEN;
+    const isStale = this.lastPongAt > 0 && Date.now() - this.lastPongAt > 28_000;
+
+    if (!isOpen || isStale) {
+      this.reconnectAttempt = 0;
+      void this.openSocket();
+    } else {
+      try {
+        this.ws?.send(JSON.stringify({ type: 'device:heartbeat' }));
+      } catch {
+        void this.openSocket();
+      }
+    }
+  };
+
+  private bindLifecycleListeners() {
+    if (this.lifecycleBound || typeof window === 'undefined') return;
+    this.lifecycleBound = true;
+    window.addEventListener('online', this.handleVisibilityOrOnline);
+    document.addEventListener('visibilitychange', this.handleVisibilityOrOnline);
+  }
+
+  private unbindLifecycleListeners() {
+    if (!this.lifecycleBound || typeof window === 'undefined') return;
+    this.lifecycleBound = false;
+    window.removeEventListener('online', this.handleVisibilityOrOnline);
+    document.removeEventListener('visibilitychange', this.handleVisibilityOrOnline);
+  }
+
+  private scheduleReconnect() {
+    if (this.stopped || this.reconnectTimer) return;
+    const delay = Math.min(8_000, 900 * Math.pow(1.5, this.reconnectAttempt));
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.openSocket();
+    }, delay);
+  }
+
   private async openSocket() {
     if (this.stopped || !this.user) return;
+    if (this.reconnectTimer) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.heartbeatTimer) {
+      window.clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+
     if (this.ws) {
       try {
+        this.ws.onclose = null;
+        this.ws.onerror = null;
         this.ws.close();
       } catch {
         // ignore
       }
       this.ws = null;
+    }
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      this.callbacks.onConnectionChange(false);
+      this.scheduleReconnect();
+      return;
     }
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -125,27 +191,47 @@ export class SwyftSocketClient {
     this.ws = sock;
 
     sock.onopen = async () => {
-      if (this.stopped) {
-        sock.close();
+      if (this.stopped || this.ws !== sock) {
+        try {
+          sock.close();
+        } catch {
+          // ignore
+        }
         return;
       }
       this.reconnectAttempt = 0;
+      this.lastPongAt = Date.now();
       await this.registerOverSocket();
       this.callbacks.onConnectionChange(true);
 
       if (this.heartbeatTimer) window.clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = window.setInterval(() => {
-        if (sock.readyState === WebSocket.OPEN) {
+        if (this.ws !== sock) return;
+        if (sock.readyState !== WebSocket.OPEN) return;
+        // Detect silently dead half-open mobile TCP sockets
+        if (Date.now() - this.lastPongAt > 32_000) {
+          void this.openSocket();
+          return;
+        }
+        try {
           sock.send(JSON.stringify({ type: 'device:heartbeat' }));
+        } catch {
+          void this.openSocket();
         }
       }, 12_000);
     };
 
     sock.onmessage = (event) => {
+      if (this.ws !== sock) return;
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(String(event.data)) as Record<string, unknown>;
       } catch {
+        return;
+      }
+
+      if (msg.type === 'device:pong' || msg.type === 'device:registered') {
+        this.lastPongAt = Date.now();
         return;
       }
 
@@ -180,22 +266,17 @@ export class SwyftSocketClient {
     };
 
     sock.onclose = () => {
+      if (this.ws !== sock) return;
       this.callbacks.onConnectionChange(false);
       if (this.heartbeatTimer) {
         window.clearInterval(this.heartbeatTimer);
         this.heartbeatTimer = null;
       }
-      if (!this.stopped) {
-        const delay = Math.min(10_000, 1000 * Math.pow(1.6, this.reconnectAttempt));
-        this.reconnectAttempt += 1;
-        this.reconnectTimer = window.setTimeout(() => {
-          void this.openSocket();
-        }, delay);
-      }
+      this.scheduleReconnect();
     };
 
     sock.onerror = () => {
-      // onclose handles reconnect
+      // onclose handles reconnect cleanly
     };
   }
 
@@ -214,7 +295,7 @@ export class SwyftSocketClient {
         }),
       );
     } catch {
-      // ignore; reconnect will retry
+      // ignore; heartbeat/reconnect will retry
     }
   }
 }
