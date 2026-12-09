@@ -1,0 +1,6 @@
+{
+  "name": "SWYFT",
+  "description": "Gesture-driven spatial object transfer: view an object through your phone camera, shake to transfer, and watch it arrive on your connected desktop.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,220 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function hasParentUser(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function isValidAttributeList(attrs) {
+      return attrs is list
+        && attrs.size() <= 6
+        && (attrs.size() <= 0 || (attrs[0] is string && attrs[0].size() <= 60))
+        && (attrs.size() <= 1 || (attrs[1] is string && attrs[1].size() <= 60))
+        && (attrs.size() <= 2 || (attrs[2] is string && attrs[2].size() <= 60))
+        && (attrs.size() <= 3 || (attrs[3] is string && attrs[3].size() <= 60))
+        && (attrs.size() <= 4 || (attrs[4] is string && attrs[4].size() <= 60))
+        && (attrs.size() <= 5 || (attrs[5] is string && attrs[5].size() <= 60));
+    }
+
+    // Validation blueprints
+    function isValidUserAccount(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeviceNode(data, userId, deviceId) {
+      return data.keys().hasAll(['deviceId', 'ownerId', 'name', 'role', 'platform', 'online', 'lastSeenAt', 'createdAt'])
+        && data.keys().hasOnly(['deviceId', 'ownerId', 'name', 'role', 'platform', 'online', 'lastSeenAt', 'createdAt'])
+        && isValidId(data.deviceId)
+        && data.deviceId == deviceId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && data.role in ['desktop', 'mobile']
+        && data.platform is string
+        && data.platform.size() >= 1
+        && data.platform.size() <= 60
+        && data.online is bool
+        && data.lastSeenAt is timestamp
+        && data.createdAt is timestamp;
+    }
+
+    function isValidObjectTransfer(data, userId, transferId) {
+      return data.keys().hasAll([
+          'transferId', 'ownerId', 'objectName', 'category', 'brand',
+          'summary', 'dominantColor', 'attributes', 'sourceDeviceId',
+          'sourceDeviceName', 'targetDeviceId', 'targetDeviceName',
+          'thumbnailDataUrl', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'transferId', 'ownerId', 'objectName', 'category', 'brand',
+          'summary', 'dominantColor', 'attributes', 'sourceDeviceId',
+          'sourceDeviceName', 'targetDeviceId', 'targetDeviceName',
+          'thumbnailDataUrl', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.transferId)
+        && data.transferId == transferId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.objectName is string
+        && data.objectName.size() >= 1
+        && data.objectName.size() <= 120
+        && data.category is string
+        && data.category.size() >= 1
+        && data.category.size() <= 60
+        && data.brand is string
+        && data.brand.size() <= 80
+        && data.summary is string
+        && data.summary.size() >= 1
+        && data.summary.size() <= 320
+        && data.dominantColor is string
+        && data.dominantColor.size() == 7
+        && data.dominantColor.matches('^#[0-9A-Fa-f]{6}$')
+        && isValidAttributeList(data.attributes)
+        && isValidId(data.sourceDeviceId)
+        && data.sourceDeviceName is string
+        && data.sourceDeviceName.size() >= 1
+        && data.sourceDeviceName.size() <= 80
+        && isValidId(data.targetDeviceId)
+        && data.targetDeviceName is string
+        && data.targetDeviceName.size() >= 1
+        && data.targetDeviceName.size() <= 80
+        && data.thumbnailDataUrl is string
+        && data.thumbnailDataUrl.size() <= 80000
+        && data.status in ['arrived', 'archived']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Account Root
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isVerifiedOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+
+      allow delete: if false;
+
+      // Registered Devices
+      match /devices/{deviceId} {
+        allow get: if isValidId(userId) && isValidId(deviceId) && isVerifiedOwner(userId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(deviceId)
+          && isVerifiedOwner(userId)
+          && isValidDeviceNode(incoming(), userId, deviceId)
+          && incoming().createdAt == request.time
+          && incoming().lastSeenAt == request.time
+          && hasParentUser(userId);
+
+        allow update: if isValidId(userId)
+          && isValidId(deviceId)
+          && isVerifiedOwner(userId)
+          && isValidDeviceNode(incoming(), userId, deviceId)
+          && incoming().deviceId == existing().deviceId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().lastSeenAt == request.time
+          && hasParentUser(userId)
+          && (
+            // Action: Heartbeat / presence update
+            incoming().diff(existing()).affectedKeys().hasOnly(['online', 'lastSeenAt'])
+            ||
+            // Action: Rename or re-register device info
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'platform', 'online', 'lastSeenAt'])
+          );
+
+        allow delete: if isValidId(userId) && isValidId(deviceId) && isVerifiedOwner(userId);
+      }
+
+      // Object Transfers
+      match /transfers/{transferId} {
+        allow get: if isValidId(userId) && isValidId(transferId) && isVerifiedOwner(userId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(transferId)
+          && isVerifiedOwner(userId)
+          && isValidObjectTransfer(incoming(), userId, transferId)
+          && incoming().status == 'arrived'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasParentUser(userId);
+
+        allow update: if isValidId(userId)
+          && isValidId(transferId)
+          && isVerifiedOwner(userId)
+          && isValidObjectTransfer(incoming(), userId, transferId)
+          && incoming().transferId == existing().transferId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && existing().status != 'archived'
+          && hasParentUser(userId)
+          && (
+            // Action: Archive transfer (terminal state)
+            (incoming().status == 'archived' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          );
+
+        allow delete: if isValidId(userId) && isValidId(transferId) && isVerifiedOwner(userId);
+      }
+    }
+  }
+}
